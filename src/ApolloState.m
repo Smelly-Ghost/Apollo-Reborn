@@ -27,6 +27,7 @@ BOOL sFeedGalleryCarousel = YES;
 BOOL sFeedGalleryEdgeSwipeNav = NO;
 BOOL sGalleryAutoplayVideos = YES;
 BOOL sGalleryAutoplayGIFs = YES;
+BOOL sGalleryMarkPostsRead = YES;
 BOOL sForwardSwipeForgetAfterScrolling = NO; // scrolling the feed away expires the forward-swipe memory (opt-in)
 BOOL sSwipeUpForComments = NO;
 BOOL sDevvitInteractivePosts = NO;

@@ -57,6 +57,9 @@ extern BOOL sFeedGalleryEdgeSwipeNav;
 // silently while they are on screen (ApolloGalleryViewController.m).
 extern BOOL sGalleryAutoplayVideos;
 extern BOOL sGalleryAutoplayGIFs;
+// Default-on: a post shown full screen in Gallery View's viewer is marked read
+// (ApolloGalleryImageViewer.m).
+extern BOOL sGalleryMarkPostsRead;
 // Default-on: scrolling the feed a few posts past where you swiped back drops
 // Apollo's forward-swipe memory (ApolloForwardSwipeExpiry.xm).
 extern BOOL sForwardSwipeForgetAfterScrolling;

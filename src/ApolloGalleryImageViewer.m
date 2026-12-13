@@ -15,6 +15,8 @@
 #import <objc/runtime.h>
 #import "ApolloClasses.h"
 #import "ApolloSpelling.h"
+#import "ApolloPostReadState.h"
+#import "ApolloState.h"
 
 // Pages either side of the current one kept warm with their FULL-SIZE image.
 // Deliberately shallow — full-res warm-up is the expensive kind of prefetch on
@@ -528,6 +530,10 @@ static UIButton *ApolloGalleryChromeButton(UIImage *symbol, NSString *title, UIV
 // setting the offset before that lands on the wrong page.
 @property (nonatomic) BOOL hasAppliedInitialIndex;
 @property (nonatomic) NSInteger pendingInitialIndex;
+// Posts this viewer has already marked read ("t3_..." fullnames). A gallery
+// post's pictures are separate pages with one post behind them, so paging
+// through its images marks the post once, not once per picture.
+@property (nonatomic, strong) NSMutableSet<NSString *> *markedReadPostFullnames;
 
 @property (nonatomic, strong) UIView *topChrome;
 @property (nonatomic, strong) UIButton *doneButton;
@@ -814,6 +820,7 @@ static UIButton *ApolloGalleryChromeButton(UIImage *symbol, NSString *title, UIV
         [self.collectionView layoutIfNeeded];
         [self.collectionView setContentOffset:CGPointMake(size.width * index, 0.0) animated:NO];
         self.currentIndex = index;
+        [self apollo_markCurrentItemRead];
         [self apollo_updateChromeContent];
         // A video opens CLEAN — the clip is the point, and every control it
         // needs lives behind the same tap that toggles chrome everywhere
@@ -1539,6 +1546,7 @@ static NSString *ApolloGalleryTimeString(NSTimeInterval seconds) {
     page = MAX(0, MIN(page, (NSInteger)self.feed.items.count - 1));
     if (page == self.currentIndex) return;
     self.currentIndex = page;
+    [self apollo_markCurrentItemRead];
     // A different post carries different details, so it starts with its card
     // showing even if the last one's was dismissed.
     self.infoPanelHiddenForItem = NO;
@@ -1975,6 +1983,28 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return NO;
     }
     return YES;
+}
+
+#pragma mark Read state
+
+// Showing a post full screen counts as opening it, the way tapping it in the
+// feed does, so it goes into Apollo's own read IDs (the set a feed cell's read
+// dimming, Hide Read Posts and Recently Read all read from). Only the page the
+// viewer is showing (currentIndex) is marked. The grid's tiles are not
+// (they're a thumbnail, like a feed cell still on screen), and neither are the
+// neighbouring pages the pager keeps loaded off screen. Opening the post's
+// comments from here marks it through the comments screen as usual.
+- (void)apollo_markCurrentItemRead {
+    if (!sGalleryMarkPostsRead) return;
+    NSString *fullname = [self apollo_currentItem].postFullname;
+    if (fullname.length == 0) return;
+    if (!self.markedReadPostFullnames) self.markedReadPostFullnames = [NSMutableSet set];
+    if ([self.markedReadPostFullnames containsObject:fullname]) return;
+    // NO when Disable Marking Posts Read is on or the tracker isn't captured
+    // yet; either way leave it unrecorded so a later visit to the page retries.
+    if (!ApolloMarkPostReadByID(fullname)) return;
+    [self.markedReadPostFullnames addObject:fullname];
+    ApolloLog(@"[Gallery] marked %@ read (page %ld)", fullname, (long)self.currentIndex);
 }
 
 #pragma mark Actions

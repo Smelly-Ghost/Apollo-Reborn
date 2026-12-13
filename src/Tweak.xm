@@ -4334,6 +4334,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyFeedGalleryEdgeSwipeNav: @NO,
                                     UDKeyGalleryAutoplayVideos: @YES,
                                     UDKeyGalleryAutoplayGIFs: @YES,
+                                    UDKeyGalleryMarkPostsRead: @YES,
                                     UDKeyForwardSwipeForgetAfterScrolling: @NO,
                                     UDKeySwipeUpForComments: @NO,
                                     UDKeySportsClipsInlineVideo: @YES,
@@ -4529,6 +4530,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sFeedGalleryEdgeSwipeNav = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFeedGalleryEdgeSwipeNav];
     sGalleryAutoplayVideos = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyGalleryAutoplayVideos];
     sGalleryAutoplayGIFs = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyGalleryAutoplayGIFs];
+    sGalleryMarkPostsRead = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyGalleryMarkPostsRead];
     sForwardSwipeForgetAfterScrolling = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyForwardSwipeForgetAfterScrolling];
     sSwipeUpForComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeySwipeUpForComments];
     sDevvitInteractivePosts = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyDevvitInteractivePosts];

@@ -14,6 +14,14 @@ FOUNDATION_EXPORT NSNotificationName const ApolloPostReadStateDidChangeNotificat
 // persisted defaults for an empty result: those may predate a history clear.
 FOUNDATION_EXPORT NSArray<NSString *> * _Nullable ApolloReadPostIDsSnapshot(void);
 
+// Marks a post read in Apollo's native read IDs, the same set a feed cell and
+// the comments screen use (bare or "t3_" IDs both work). Main-thread or any
+// queue: the write is an async barrier on the tracker's own queue. Returns NO,
+// and marks nothing, when "Disable Marking Posts Read" is on, the ID is empty,
+// or the tracker has not been captured yet. Like every tweak mark, it does not
+// feed Apollo's account sync counters (see ApolloRecentlyRead.xm).
+FOUNDATION_EXPORT BOOL ApolloMarkPostReadByID(NSString *postID);
+
 // Apollo's own last-read comment baselines, keyed by bare post ID. A missing
 // key means there is no known baseline, not a count of zero. The native tracker
 // publishes its JSON to defaults on every save, so this reads live native

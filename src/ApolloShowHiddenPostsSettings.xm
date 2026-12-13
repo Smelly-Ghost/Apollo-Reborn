@@ -7,6 +7,7 @@
 
 #import "ApolloCommon.h"
 #import "ApolloShowHiddenPosts.h"
+#import "ApolloShowHiddenPostsMerge.h"
 #import "ApolloThemeRuntime.h"
 #import "ApolloWebJSON.h"
 #import "UserDefaultConstants.h"
@@ -54,6 +55,7 @@ static UITableViewCell *ApolloSHPCell(UIViewController *vc, NSInteger row, UITab
                         BOOL on = ((UISwitch *)action.sender).isOn;
                         ApolloShowHiddenSetShowsInSubreddits(on);
                         [[NSUserDefaults standardUserDefaults] setBool:on forKey:UDKeyShowHiddenPostsInSubreddits];
+                        if (on) ApolloShowHiddenBuildIndexIfEnabled();
                     }] forControlEvents:UIControlEventValueChanged];
                 } else {
                     cell.textLabel.text = @"Remember Per Subreddit";

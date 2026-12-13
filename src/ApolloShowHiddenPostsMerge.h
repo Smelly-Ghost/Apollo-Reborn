@@ -39,16 +39,16 @@ void ApolloShowHiddenForgetHiddenLinks(void);
 NSDate *_Nullable ApolloShowHiddenOldestUnpinned(NSArray *items);
 
 // `items` (one page of `subreddit`'s listing) with the hidden posts from
-// `hiddenLinks` that belong to it. A page covers the posts created between
-// the oldest unpinned post on it and `newerThanOrNil` (the previous page's
-// oldest; nil for a first page, which takes everything newer). The last page
-// (`lastPage`) also takes everything older. Each added post goes in front of
-// the first unpinned post created before it. Posts already on the page are
-// left out. `oldestOut` gets this page's oldest unpinned post date, for the
-// next page. Main thread only.
-NSArray *ApolloShowHiddenMergePage(NSArray *items, NSArray *hiddenLinks, NSString *subreddit,
-                                   NSDate *_Nullable newerThanOrNil, BOOL lastPage,
-                                   NSDate *_Nullable *_Nullable oldestOut, NSUInteger *_Nullable addedOut);
+// `hiddenLinks` that belong to it. The feed is ordered by creation time, or by
+// score when `byScore` (Top). A page covers the posts from the lowest value
+// among its unpinned posts up to `upperOrNil` (the previous page's lowest; nil
+// for a first page, which takes everything above). The last page (`lastPage`)
+// also takes everything below. Each added post goes in front of the first
+// unpinned post with a lower value. Posts already on the page are left out.
+// `lowestOut` gets this page's lowest value, for the next page. Main thread only.
+NSArray *ApolloShowHiddenMergePage(NSArray *items, NSArray *hiddenLinks, NSString *subreddit, BOOL byScore,
+                                   NSNumber *_Nullable upperOrNil, BOOL lastPage,
+                                   NSNumber *_Nullable *_Nullable lowestOut, NSUInteger *_Nullable addedOut);
 
 #ifdef __cplusplus
 }

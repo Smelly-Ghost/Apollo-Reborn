@@ -21,8 +21,9 @@ static NSUInteger const kApolloShowHiddenMaxPages = 10;          // Reddit stops
 static NSUInteger const kApolloShowHiddenMaxEntries = 1000;
 static NSUInteger const kApolloShowHiddenInfoBatch = 100;        // /api/info limit
 static NSTimeInterval const kApolloShowHiddenSyncInterval = 2 * 60;
-// Bumped when a saved index can't be trusted (v1 could mark a partial build complete).
-static NSInteger const kApolloShowHiddenIndexVersion = 2;
+// Bumped when a saved index can't be trusted (v1 and v2 could mark a partial or failed build complete).
+static NSInteger const kApolloShowHiddenIndexVersion = 3;
+static NSTimeInterval const kApolloShowHiddenRetryDelay = 60;
 
 typedef void (^ApolloShowHiddenListingCompletion)(NSArray *items, id nextPagination, NSError *error);
 typedef void (^ApolloShowHiddenThingsCompletion)(NSArray *things, NSError *error);
@@ -50,7 +51,7 @@ typedef void (^ApolloShowHiddenThingsCompletion)(NSArray *things, NSError *error
 @property (nonatomic, strong) NSDate *syncedAt;
 @property (nonatomic) BOOL headSynced;                           // this sync round reached a known post
 @property (nonatomic) BOOL loading;
-@property (nonatomic) BOOL tailStalled;                          // building failed this launch; stop until relaunch
+@property (nonatomic, strong) NSDate *stalledAt;                 // last failed request; wait a minute before the next
 @property (nonatomic) NSUInteger headPages;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *headNew;
 @property (nonatomic, strong) NSMutableArray<ApolloShowHiddenWaiter *> *waiters;
@@ -94,6 +95,13 @@ static NSDate *ApolloShowHiddenCreated(id link) {
 
 static BOOL ApolloShowHiddenIsPinned(id link) {
     return ApolloShowHiddenSendBool(link, @selector(stickied)) || ApolloShowHiddenSendBool(link, @selector(isStickied));
+}
+
+// NO only when the link says it isn't hidden (the account unhid it since the index saw it).
+static BOOL ApolloShowHiddenStillHidden(id link) {
+    if ([link respondsToSelector:@selector(isHidden)]) return ApolloShowHiddenSendBool(link, @selector(isHidden));
+    if ([link respondsToSelector:@selector(hidden)]) return ApolloShowHiddenSendBool(link, @selector(hidden));
+    return YES;
 }
 
 static NSDictionary *ApolloShowHiddenEntryForLink(id link) {
@@ -187,9 +195,15 @@ static void ApolloShowHiddenLoadPage(ApolloShowHiddenIndex *index, NSString *aft
 // Pages don't wait for the check for new hides once there is an index: Reddit
 // still returns a post for a few minutes after it is hidden (show=all), and
 // the check runs in the background for the next page.
+static BOOL ApolloShowHiddenStalled(ApolloShowHiddenIndex *index) {
+    return index.stalledAt && -[index.stalledAt timeIntervalSinceNow] < kApolloShowHiddenRetryDelay;
+}
+
 static BOOL ApolloShowHiddenIndexCovers(ApolloShowHiddenIndex *index, NSDate *cutoff) {
+    // After a failed request, pages go ahead with what there is.
+    if (ApolloShowHiddenStalled(index)) return YES;
     if (!index.headSynced && index.entries.count == 0) return NO;
-    if (index.complete || index.tailStalled) return YES;
+    if (index.complete) return YES;
     if (!cutoff || !index.oldestOnTail) return NO;
     return [index.oldestOnTail compare:cutoff] == NSOrderedAscending;
 }
@@ -205,11 +219,8 @@ static void ApolloShowHiddenPump(ApolloShowHiddenIndex *index) {
     for (ApolloShowHiddenWaiter *waiter in ready) waiter.ready();
     // Keep building the rest of a first index in the background: later pages,
     // Top and the next launch all want it.
-    if (index.loading || !index.client) return;
-    if (!index.headSynced || index.waiters.count > 0 || (!index.complete && !index.tailStalled)) {
-        if (index.headSynced && (index.complete || index.tailStalled)) return;   // nothing left to load
-        ApolloShowHiddenStep(index);
-    }
+    if (index.loading || !index.client || ApolloShowHiddenStalled(index)) return;
+    if (!index.headSynced || !index.complete) ApolloShowHiddenStep(index);
 }
 
 static void ApolloShowHiddenNoteLinks(NSArray *items) {
@@ -247,8 +258,18 @@ static void ApolloShowHiddenStep(ApolloShowHiddenIndex *index) {
                     [index.headNew addObject:entry];
                 }
             }
+            if (error || ![items isKindOfClass:NSArray.class]) {
+                // Try again in a minute; what was found so far waits for it.
+                ApolloLog(@"[ShowHidden] index for u/%@: checking for new hides failed (%@ %ld: %@)", index.username,
+                          error.domain, (long)error.code, error.localizedDescription);
+                index.stalledAt = [NSDate date];
+                index.headPages = 0;
+                [index.headNew removeAllObjects];
+                ApolloShowHiddenPump(index);
+                return;
+            }
             NSString *next = ApolloShowHiddenString(nextPagination, @selector(after));
-            BOOL listEnded = error || items.count == 0 || next.length == 0;
+            BOOL listEnded = items.count == 0 || next.length == 0;
             if (building) {
                 // A first build: the top pages are the index.
                 NSDate *newest = nil;
@@ -258,15 +279,14 @@ static void ApolloShowHiddenStep(ApolloShowHiddenIndex *index) {
                 }
                 index.oldestOnTail = newest;
                 index.tailAfter = next;
-                if (listEnded || index.headPages >= kApolloShowHiddenMaxPages) index.complete = YES;
+                index.complete = listEnded || index.headPages >= kApolloShowHiddenMaxPages;
             }
             if (reachedKnown || listEnded || index.headPages >= kApolloShowHiddenMaxPages || building) {
                 NSIndexSet *front = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, index.headNew.count)];
                 [index.entries insertObjects:index.headNew atIndexes:front];
                 for (NSDictionary *entry in index.headNew) [index.names addObject:entry[@"n"]];
-                ApolloLog(@"[ShowHidden] index for u/%@: %lu new hide(s) from %lu request(s)%@, %lu posts%@", index.username,
+                ApolloLog(@"[ShowHidden] index for u/%@: %lu new hide(s) from %lu request(s), %lu posts%@", index.username,
                           (unsigned long)index.headNew.count, (unsigned long)index.headPages,
-                          error ? [NSString stringWithFormat:@" (failed: %@ %ld)", error.domain, (long)error.code] : @"",
                           (unsigned long)index.entries.count, index.complete ? @", complete" : @"");
                 [index.headNew removeAllObjects];
                 // A first build carries on from tailAfter (ApolloShowHiddenPump).
@@ -287,7 +307,7 @@ static void ApolloShowHiddenStep(ApolloShowHiddenIndex *index) {
             // Keep what was built and carry on from the same place next launch.
             ApolloLog(@"[ShowHidden] index for u/%@: building stopped at %lu posts (%@ %ld: %@)", index.username,
                       (unsigned long)index.entries.count, error.domain, (long)error.code, error.localizedDescription);
-            index.tailStalled = YES;
+            index.stalledAt = [NSDate date];
             ApolloShowHiddenPump(index);
             return;
         }
@@ -370,9 +390,25 @@ void ApolloShowHiddenLinksForPage(id client, NSString *username, NSString *subre
         }
         ApolloShowHiddenFetchThings(client, names, ^{
             NSMutableArray *links = [NSMutableArray array];
+            // The index only learns of new hides. A post that was unhidden
+            // since shows up here as not hidden: drop it from the index.
+            NSMutableSet<NSString *> *unhidden = [NSMutableSet set];
             for (NSString *name in names) {
                 id link = ApolloShowHiddenLinkCache()[name];
-                if (link) [links addObject:link];
+                if (!link) continue;
+                if (ApolloShowHiddenStillHidden(link)) [links addObject:link];
+                else [unhidden addObject:name];
+            }
+            if (unhidden.count > 0) {
+                NSIndexSet *gone = [index.entries indexesOfObjectsPassingTest:^BOOL(NSDictionary *entry, NSUInteger i, BOOL *stop) {
+                    return [unhidden containsObject:entry[@"n"]];
+                }];
+                [index.entries removeObjectsAtIndexes:gone];
+                [index.names minusSet:unhidden];
+                [ApolloShowHiddenLinkCache() removeObjectsForKeys:unhidden.allObjects];
+                ApolloLog(@"[ShowHidden] index for u/%@: dropped %lu post(s) that are no longer hidden", index.username,
+                          (unsigned long)unhidden.count);
+                ApolloShowHiddenSaveIndex(index);
             }
             completion(links);
         });
@@ -387,6 +423,7 @@ void ApolloShowHiddenBuildIndex(id client, NSString *username) {
     index.client = client;
     if (!index.headNew) index.headNew = [NSMutableArray array];
     if (index.complete && index.headSynced) return;
+    index.stalledAt = nil;
     ApolloLog(@"[ShowHidden] index for u/%@: building ahead of time", index.username);
     // A waiter that needs the whole list keeps the build going to the end.
     ApolloShowHiddenWaiter *waiter = [ApolloShowHiddenWaiter new];
@@ -413,25 +450,39 @@ NSDate *ApolloShowHiddenOldestUnpinned(NSArray *items) {
     return oldest;
 }
 
-NSArray *ApolloShowHiddenMergePage(NSArray *items, NSArray *hiddenLinks, NSString *subreddit,
-                                   NSDate *newerThanOrNil, BOOL lastPage, NSDate **oldestOut, NSUInteger *addedOut) {
+// The value a feed orders its posts by: score for Top, creation time otherwise.
+static double ApolloShowHiddenSortKey(id link, BOOL byScore, BOOL *found) {
+    if (byScore) {
+        BOOL has = [link respondsToSelector:@selector(score)];
+        if (found) *found = has;
+        return has ? (double)((NSInteger (*)(id, SEL))objc_msgSend)(link, @selector(score)) : 0;
+    }
+    NSDate *created = ApolloShowHiddenCreated(link);
+    if (found) *found = created != nil;
+    return created.timeIntervalSince1970;
+}
+
+NSArray *ApolloShowHiddenMergePage(NSArray *items, NSArray *hiddenLinks, NSString *subreddit, BOOL byScore,
+                                   NSNumber *upperOrNil, BOOL lastPage, NSNumber **lowestOut, NSUInteger *addedOut) {
     if (addedOut) *addedOut = 0;
-    if (oldestOut) *oldestOut = nil;
-    if (![items isKindOfClass:NSArray.class] || hiddenLinks.count == 0 || subreddit.length == 0) return items;
+    if (lowestOut) *lowestOut = nil;
+    if (![items isKindOfClass:NSArray.class]) return items;
 
     NSMutableSet<NSString *> *onPage = [NSMutableSet set];
-    NSDate *oldest = nil;
+    BOOL haveLowest = NO;
+    double lowest = 0;
     for (id item in items) {
         NSString *name = ApolloShowHiddenString(item, @selector(fullName));
         if (name) [onPage addObject:name];
         if (ApolloShowHiddenIsPinned(item)) continue;
-        NSDate *created = ApolloShowHiddenCreated(item);
-        if (created && (!oldest || [created compare:oldest] == NSOrderedAscending)) oldest = created;
+        BOOL found = NO;
+        double key = ApolloShowHiddenSortKey(item, byScore, &found);
+        if (found && (!haveLowest || key < lowest)) { lowest = key; haveLowest = YES; }
     }
-    if (oldestOut) *oldestOut = oldest;
-    // A page of pinned posts only, or one RedditKit gave no dates: nothing to
-    // place hidden posts against.
-    if (!oldest && !lastPage) return items;
+    if (lowestOut && haveLowest) *lowestOut = @(lowest);
+    if (hiddenLinks.count == 0 || subreddit.length == 0) return items;
+    // A page of pinned posts only: nothing to place hidden posts against.
+    if (!haveLowest && !lastPage) return items;
 
     NSMutableArray *candidates = [NSMutableArray array];
     for (id link in hiddenLinks) {
@@ -439,23 +490,25 @@ NSArray *ApolloShowHiddenMergePage(NSArray *items, NSArray *hiddenLinks, NSStrin
         if (!linkSubreddit || [linkSubreddit caseInsensitiveCompare:subreddit] != NSOrderedSame) continue;
         NSString *name = ApolloShowHiddenString(link, @selector(fullName));
         if (!name || [onPage containsObject:name]) continue;
-        NSDate *created = ApolloShowHiddenCreated(link);
-        if (!created) continue;
-        if (newerThanOrNil && [created compare:newerThanOrNil] != NSOrderedAscending) continue;   // an earlier page's
-        if (!lastPage && oldest && [created compare:oldest] == NSOrderedAscending) continue;      // a later page's
+        BOOL found = NO;
+        double key = ApolloShowHiddenSortKey(link, byScore, &found);
+        if (!found) continue;
+        if (upperOrNil && key >= upperOrNil.doubleValue) continue;        // an earlier page's
+        if (!lastPage && haveLowest && key < lowest) continue;           // a later page's
         [candidates addObject:link];
     }
     if (candidates.count == 0) return items;
 
     NSMutableArray *merged = [items mutableCopy];
     for (id link in candidates) {
-        NSDate *created = ApolloShowHiddenCreated(link);
+        double key = ApolloShowHiddenSortKey(link, byScore, NULL);
         NSUInteger index = merged.count;
         for (NSUInteger i = 0; i < merged.count; i++) {
             id item = merged[i];
             if (ApolloShowHiddenIsPinned(item)) continue;
-            NSDate *itemCreated = ApolloShowHiddenCreated(item);
-            if (itemCreated && [itemCreated compare:created] == NSOrderedAscending) {
+            BOOL found = NO;
+            double itemKey = ApolloShowHiddenSortKey(item, byScore, &found);
+            if (found && itemKey < key) {
                 index = i;
                 break;
             }

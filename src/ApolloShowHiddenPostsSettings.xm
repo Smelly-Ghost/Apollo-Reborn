@@ -21,7 +21,7 @@ enum {
 };
 
 static NSString *const kApolloSHPFooter =
-    @"Posts you hid show up again in subreddit feeds. That includes posts hidden by Hide Read Posts, Auto Hide Read Posts and Reddit's \"hide posts I voted on\" options. Home, Popular, All and multireddits still hide them.\n\nA subreddit's ••• menu changes this for that subreddit. Remember Per Subreddit keeps that choice after Apollo quits.";
+    @"Posts you hid show up again in subreddit feeds. That includes posts hidden by Hide Read Posts, Auto Hide Read Posts and Reddit's \"hide posts I voted on\" options. Home, Popular, All and multireddits still hide them. Reddit keeps a list of only your most recent 1,000 or so hidden posts, so older ones may not come back.\n\nA subreddit's ••• menu changes this for that subreddit. Remember Per Subreddit keeps that choice after Apollo quits.";
 
 static const void *kApolloSHPCellsKey = &kApolloSHPCellsKey;
 

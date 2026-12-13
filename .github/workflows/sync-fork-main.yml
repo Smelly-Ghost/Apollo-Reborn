@@ -1,0 +1,57 @@
+name: Sync main from upstream
+
+# Fork-only: keeps this fork's `main` identical to Apollo-Reborn/Apollo-Reborn
+# `main`. Fast-forward only, so it never makes a merge commit and stops with an
+# error if `main` ever gets a commit of its own.
+#
+# Scheduled workflows only run from the repository's default branch, so this
+# file lives on its own `ci/sync-upstream` branch that is merged into the
+# default branch (`build/eric`), never into `main`.
+#
+# Token: GITHUB_TOKEN cannot push commits that change files under
+# .github/workflows, which upstream does now and then. Add a fine-grained
+# personal access token for this repository with Contents and Workflows set to
+# Read and write as the repository secret SYNC_TOKEN, and the sync never stops
+# on those commits.
+
+on:
+  schedule:
+    - cron: '17 12 * * *'   # daily, 12:17 UTC (5:17 AM Arizona)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'Apollo-Reborn/Apollo-Reborn'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fast-forward main to upstream
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/Apollo-Reborn/Apollo-Reborn.git main
+          before=$(git rev-parse HEAD)
+          after=$(git rev-parse FETCH_HEAD)
+          if [ "$before" = "$after" ]; then
+            echo "main is already up to date ($before)."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$before" "$after"; then
+            echo "::error::main has commits that are not upstream, so it can't be fast-forwarded. Reset it to upstream by hand."
+            exit 1
+          fi
+          git push origin "$after:refs/heads/main"
+          echo "Fast-forwarded main from $before to $after:"
+          git log --oneline "$before..$after"

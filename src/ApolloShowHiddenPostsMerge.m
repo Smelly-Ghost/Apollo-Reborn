@@ -12,13 +12,18 @@
 // The account's Hidden list is kept as an index (fullname, subreddit, created)
 // in Library/Caches, in hide order, newest first. Building it the first time
 // takes up to 10 requests; after that one request at the top of the list
-// usually finds every new hide (it stops at the first post it already has). A
+// usually finds every new hide (it stops at the first post it already has).
+// Posts stay in the index when they fall off the end of Reddit's list (up to
+// 10,000), and leave it when Reddit says they are unhidden or gone. A
 // page then fetches only its own subreddit's posts in its date range, in one
 // /api/info request, unless this launch already has them.
 
 static NSUInteger const kApolloShowHiddenPageSize = 100;
 static NSUInteger const kApolloShowHiddenMaxPages = 10;          // Reddit stops at ~1000
-static NSUInteger const kApolloShowHiddenMaxEntries = 1000;
+// The saved index keeps what it has seen after Reddit's list lets go of it, so
+// it reaches further back the longer the setting has been on.
+static NSUInteger const kApolloShowHiddenMaxEntries = 10000;
+static NSUInteger const kApolloShowHiddenMaxFetch = 1000;        // posts one page asks /api/info for
 static NSUInteger const kApolloShowHiddenInfoBatch = 100;        // /api/info limit
 static NSTimeInterval const kApolloShowHiddenSyncInterval = 2 * 60;
 // Bumped when a saved index can't be trusted (v1 and v2 could mark a partial or failed build complete).
@@ -53,6 +58,7 @@ typedef void (^ApolloShowHiddenThingsCompletion)(NSArray *things, NSError *error
 @property (nonatomic) BOOL loading;
 @property (nonatomic, strong) NSDate *stalledAt;                 // last failed request; wait a minute before the next
 @property (nonatomic) NSUInteger headPages;
+@property (nonatomic) NSUInteger tailPages;                      // this launch
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *headNew;
 @property (nonatomic, strong) NSMutableArray<ApolloShowHiddenWaiter *> *waiters;
 @end
@@ -234,7 +240,7 @@ static void ApolloShowHiddenTrim(ApolloShowHiddenIndex *index) {
     while (index.entries.count > kApolloShowHiddenMaxEntries) {
         [index.names removeObject:index.entries.lastObject[@"n"]];
         [index.entries removeLastObject];
-        index.complete = YES;   // Reddit's own list stops here too
+        index.complete = YES;
     }
 }
 
@@ -323,7 +329,9 @@ static void ApolloShowHiddenStep(ApolloShowHiddenIndex *index) {
         }
         index.oldestOnTail = newest ?: index.oldestOnTail;
         index.tailAfter = ApolloShowHiddenString(nextPagination, @selector(after));
-        if (index.tailAfter.length == 0 || items.count == 0 || index.entries.count >= kApolloShowHiddenMaxEntries) index.complete = YES;
+        index.tailPages++;
+        // Reddit's list ends at about 1000 posts; the page count is only a backstop.
+        if (index.tailAfter.length == 0 || items.count == 0 || index.tailPages >= kApolloShowHiddenMaxPages) index.complete = YES;
         ApolloLog(@"[ShowHidden] index for u/%@: built to %lu posts%@", index.username, (unsigned long)index.entries.count,
                   index.complete ? @", complete" : @"");
         ApolloShowHiddenTrim(index);
@@ -333,15 +341,19 @@ static void ApolloShowHiddenStep(ApolloShowHiddenIndex *index) {
 }
 
 // Fetches the posts named in `names` that this launch hasn't seen, 100 per
-// request, all at once. `completion` runs on main.
-static void ApolloShowHiddenFetchThings(id client, NSArray<NSString *> *names, dispatch_block_t completion) {
+// request, all at once, at most kApolloShowHiddenMaxFetch of them (the rest
+// wait for a later page). `completion` runs on main with the names Reddit was
+// asked for and answered: one of those with no link is a post that is gone.
+static void ApolloShowHiddenFetchThings(id client, NSArray<NSString *> *names, void (^completion)(NSSet<NSString *> *answered)) {
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
     for (NSString *name in names) {
         if (!ApolloShowHiddenLinkCache()[name]) [missing addObject:name];
+        if (missing.count >= kApolloShowHiddenMaxFetch) break;
     }
     SEL things = @selector(thingsByFullNames:completion:);
+    NSMutableSet<NSString *> *answered = [NSMutableSet set];
     if (missing.count == 0 || ![client respondsToSelector:things]) {
-        completion();
+        completion(answered);
         return;
     }
     dispatch_group_t group = dispatch_group_create();
@@ -350,8 +362,10 @@ static void ApolloShowHiddenFetchThings(id client, NSArray<NSString *> *names, d
         dispatch_group_enter(group);
         ApolloShowHiddenThingsCompletion done = ^(NSArray *found, NSError *error) {
             void (^note)(void) = ^{
-                if (!error && [found isKindOfClass:NSArray.class]) ApolloShowHiddenNoteLinks(found);
-                else ApolloLog(@"[ShowHidden] /api/info for %lu post(s) failed: %@ %ld", (unsigned long)batch.count, error.domain, (long)error.code);
+                if (!error && [found isKindOfClass:NSArray.class]) {
+                    ApolloShowHiddenNoteLinks(found);
+                    [answered addObjectsFromArray:batch];
+                } else ApolloLog(@"[ShowHidden] /api/info for %lu post(s) failed: %@ %ld", (unsigned long)batch.count, error.domain, (long)error.code);
                 dispatch_group_leave(group);
             };
             if ([NSThread isMainThread]) note(); else dispatch_async(dispatch_get_main_queue(), note);
@@ -359,7 +373,7 @@ static void ApolloShowHiddenFetchThings(id client, NSArray<NSString *> *names, d
         ((id (*)(id, SEL, id, id))objc_msgSend)(client, things, batch, done);
     }
     ApolloLog(@"[ShowHidden] fetching %lu hidden post(s) by name", (unsigned long)missing.count);
-    dispatch_group_notify(group, dispatch_get_main_queue(), completion);
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{ completion(answered); });
 }
 
 void ApolloShowHiddenLinksForPage(id client, NSString *username, NSString *subreddit, NSDate *newerThan,
@@ -388,14 +402,19 @@ void ApolloShowHiddenLinksForPage(id client, NSString *username, NSString *subre
             if (olderThan && [created compare:olderThan] == NSOrderedAscending) continue;
             [names addObject:entry[@"n"]];
         }
-        ApolloShowHiddenFetchThings(client, names, ^{
+        ApolloShowHiddenFetchThings(client, names, ^(NSSet<NSString *> *answered) {
             NSMutableArray *links = [NSMutableArray array];
             // The index only learns of new hides. A post that was unhidden
-            // since shows up here as not hidden: drop it from the index.
+            // since shows up here as not hidden, and a deleted one doesn't
+            // show up at all: drop both from the index.
             NSMutableSet<NSString *> *unhidden = [NSMutableSet set];
             for (NSString *name in names) {
                 id link = ApolloShowHiddenLinkCache()[name];
-                if (!link) continue;
+                if (!link) {
+                    // Asked for and not returned: deleted, or otherwise gone.
+                    if ([answered containsObject:name]) [unhidden addObject:name];
+                    continue;
+                }
                 if (ApolloShowHiddenStillHidden(link)) [links addObject:link];
                 else [unhidden addObject:name];
             }
@@ -406,7 +425,7 @@ void ApolloShowHiddenLinksForPage(id client, NSString *username, NSString *subre
                 [index.entries removeObjectsAtIndexes:gone];
                 [index.names minusSet:unhidden];
                 [ApolloShowHiddenLinkCache() removeObjectsForKeys:unhidden.allObjects];
-                ApolloLog(@"[ShowHidden] index for u/%@: dropped %lu post(s) that are no longer hidden", index.username,
+                ApolloLog(@"[ShowHidden] index for u/%@: dropped %lu post(s) that are no longer hidden or are gone", index.username,
                           (unsigned long)unhidden.count);
                 ApolloShowHiddenSaveIndex(index);
             }

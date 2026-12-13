@@ -10,6 +10,7 @@ extern "C" {
 // posts (it only returns a post for the few minutes after it was hidden), so a
 // subreddit feed gets them from the account's own Hidden listing instead:
 // /user/<name>/hidden, newest hide first, which Reddit caps at about 1000 posts.
+// The saved index of that list keeps posts after they fall off its end.
 
 typedef void (^ApolloShowHiddenLinksCompletion)(NSArray *links);
 

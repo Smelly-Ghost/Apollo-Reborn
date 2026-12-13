@@ -27,6 +27,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)galleryViewer:(ApolloGalleryImageViewer *)viewer willDismissAtIndex:(NSInteger)index;
 // The dismissal has completed; the retained grid can resume playback.
 - (void)galleryViewerDidDismiss:(ApolloGalleryImageViewer *)viewer;
+// The viewer marked a post read ("Mark Read in Gallery View"). The grid uses it
+// to redraw the feed it was opened from once you go back to it.
+- (void)galleryViewer:(ApolloGalleryImageViewer *)viewer didMarkPostReadWithFullname:(NSString *)fullname;
 @end
 
 @interface ApolloGalleryImageViewer : UIViewController

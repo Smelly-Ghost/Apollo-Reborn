@@ -2004,6 +2004,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // yet; either way leave it unrecorded so a later visit to the page retries.
     if (!ApolloMarkPostReadByID(fullname)) return;
     [self.markedReadPostFullnames addObject:fullname];
+    id<ApolloGalleryImageViewerDelegate> delegate = self.galleryDelegate;
+    if ([delegate respondsToSelector:@selector(galleryViewer:didMarkPostReadWithFullname:)]) {
+        [delegate galleryViewer:self didMarkPostReadWithFullname:fullname];
+    }
     ApolloLog(@"[Gallery] marked %@ read (page %ld)", fullname, (long)self.currentIndex);
 }
 

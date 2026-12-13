@@ -703,6 +703,12 @@ static void *kApolloGalleryTileItemStatusContext = &kApolloGalleryTileItemStatus
 // A deferred -apollo_refreshTilePlayback is queued (see
 // -apollo_setNeedsTilePlaybackRefresh).
 @property (nonatomic) BOOL tilePlaybackRefreshQueued;
+// The screen the gallery was pushed from, and whether the viewer marked any
+// post read during this visit. A feed only works out a post's read dimming
+// when it builds that row, so going back would still show those posts unread
+// until a refresh; the grid has the source rebuild its rows as it pops.
+@property (nonatomic, weak, nullable) UIViewController *sourceViewController;
+@property (nonatomic) BOOL sourceNeedsReadStateRedraw;
 @end
 
 @implementation ApolloGalleryViewController
@@ -929,6 +935,7 @@ static BOOL ApolloGalleryPush(ApolloGalleryViewController *gallery,
     }
     ApolloLog(@"[Gallery] %@ filters: %@", gallery.sourceDescription, gallery.feed.filters.logDescription);
     gallery.sourceSnapshotSeeded = ApolloGallerySeedFeedFromSource(gallery.feed, sourceViewController);
+    gallery.sourceViewController = sourceViewController;
     [navigationController pushViewController:gallery animated:YES];
     return YES;
 }
@@ -1232,6 +1239,34 @@ static BOOL ApolloGalleryPush(ApolloGalleryViewController *gallery,
     // Popping, or the viewer going up over the grid: nothing behind it should
     // keep a decoder busy.
     [self apollo_stopAllTilePlayback];
+    // Leaving for the screen underneath (a tap on Back or a swipe-back): redraw
+    // it now, before it appears, so the posts just viewed come back dimmed.
+    if (self.isMovingFromParentViewController) [self apollo_redrawSourceReadStateIfNeeded];
+}
+
+// Apollo's posts screens answer their appearance notification with a plain
+// table reload ("Bold Post Titles" relies on the same one), which rebuilds each
+// row and reads its read state again. Calling the source's own handler keeps
+// the reload to that one screen; the tweak's hooks on it (Recently Read, hidden
+// posts' size scope) still run. A source without the handler (a screen that
+// isn't an Apollo posts list) gets the app-wide notification instead.
+- (void)apollo_redrawSourceReadStateIfNeeded {
+    if (!self.sourceNeedsReadStateRedraw) return;
+    self.sourceNeedsReadStateRedraw = NO;
+    NSString *name = @"com.christianselig.PostCellAppearanceUpdated";
+    UIViewController *source = self.sourceViewController;
+    SEL handler = @selector(appFontChangedWithNotification:);
+    if ([source respondsToSelector:handler]) {
+        // A Swift @objc handler bridges its Notification argument, so pass a
+        // real one rather than nil.
+        NSNotification *notification = [NSNotification notificationWithName:name object:nil];
+        ((void (*)(id, SEL, NSNotification *))objc_msgSend)(source, handler, notification);
+        ApolloLog(@"[Gallery] redrew %@ for read state", NSStringFromClass(source.class));
+    } else {
+        [[NSNotificationCenter defaultCenter] postNotificationName:name object:nil];
+        ApolloLog(@"[Gallery] posted appearance update for read state (source %@)",
+                  source ? NSStringFromClass(source.class) : @"gone");
+    }
 }
 
 - (void)didReceiveMemoryWarning {
@@ -2495,6 +2530,12 @@ static BOOL ApolloGalleryTileAutoplayEnabledForKind(ApolloGalleryMediaKind kind)
     }
     [self apollo_refreshTilePlayback];
     [self apollo_scheduleViewportFill];
+}
+
+- (void)galleryViewer:(ApolloGalleryImageViewer *)viewer didMarkPostReadWithFullname:(NSString *)fullname {
+    self.sourceNeedsReadStateRedraw = YES;
+    (void)viewer;
+    (void)fullname;
 }
 
 - (void)galleryViewer:(ApolloGalleryImageViewer *)viewer willDismissAtIndex:(NSInteger)index {

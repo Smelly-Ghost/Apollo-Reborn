@@ -87,6 +87,7 @@
 #import "settings/ApolloSubredditSectionsViewController.h"
 #import "ApolloActionMenuLayout.h"
 #import "settings/ApolloActionMenuSettingsViewController.h"
+#import "settings/ApolloEditorToolbarSettingsViewController.h"
 #import "ApolloFollowingSection.h"
 #import "settings/TranslationSettingsViewController.h"
 #import "PictureInPictureViewController.h"
@@ -2428,6 +2429,22 @@ typedef NS_ENUM(NSInteger, Tag) {
         sectionWithTitle:@"Menus"
         footer:@"Reorder or hide items in feed, post, comment, and moderator menus."
         rows:@[ actionMenus ]];
+}
+
+// Interface → Text Editor: the formatting toolbar's buttons live on their own
+// screen (ApolloEditorToolbarSettingsViewController).
+- (ApolloSettingsSection *)buildInterfaceTextEditorSection {
+    ApolloSettingsRow *toolbar =
+        [self hubDisclosureRowWithID:@"interface.editorToolbar"
+                               title:@"Customize Editor Toolbar"
+                            subtitle:nil
+                                push:^UIViewController * {
+            return [[ApolloEditorToolbarSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        }];
+    return [ApolloSettingsSection
+        sectionWithTitle:@"Text Editor"
+        footer:@"Reorder or hide the buttons above the keyboard."
+        rows:@[ toolbar ]];
 }
 
 - (ApolloSettingsSection *)buildUserProfilesLayoutSection {
@@ -6411,7 +6428,8 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
               [self buildInterfaceUnreadBadgesSection],
               [self buildInterfaceDisplayNavigationSection],
               [self buildInterfaceLiquidGlassSection],
-              [self buildInterfaceMenusSection] ];
+              [self buildInterfaceMenusSection],
+              [self buildInterfaceTextEditorSection] ];
 }
 @end
 

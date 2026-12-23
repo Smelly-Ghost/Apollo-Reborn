@@ -221,6 +221,10 @@ static BOOL ApolloMarkPostIDAsRead(NSString *postID) {
     });
 }
 
+BOOL ApolloMarkPostReadByID(NSString *postID) {
+    return ApolloMarkPostIDAsRead(postID);
+}
+
 // NewCommentsTracker synchronously publishes its snapshots to defaults before
 // posting com.christianselig.ReadCommentsUpdated. This avoids reading its inline
 // Swift OrderedDictionary: the JSON is ["abc123", {"totalComments": 42,

@@ -85,6 +85,13 @@ static const void *kApolloAvatarDecoratorImageKey = &kApolloAvatarDecoratorImage
 static const void *kApolloAvatarDiameterKey = &kApolloAvatarDiameterKey;
 static const void *kApolloAvatarApplyingTextKey = &kApolloAvatarApplyingTextKey;
 static NSString *const kApolloAvatarAttachmentMarkerAttributeName = @"ApolloAvatarAttachment";
+// Share as Image byline text node -> @[subreddit, icon UIImage] it should keep
+// showing (see ApolloAvatarInsertSubredditIconIntoPostInfo).
+static const void *kApolloShareSubredditIconKey = &kApolloShareSubredditIconKey;
+// Marks that icon's attachment. Kept separate from the author avatar's marker:
+// the avatar re-apply treats any avatar-marked text as already done, so a
+// shared marker would stop the author avatar coming back after a text reset.
+static NSString *const kApolloShareSubredditIconMarkerAttributeName = @"ApolloShareSubredditIconAttachment";
 static const void *kApolloAvatarPendingFetchUsernameKey = &kApolloAvatarPendingFetchUsernameKey;
 static const void *kApolloAvatarPendingLateReapplyUsernameKey = &kApolloAvatarPendingLateReapplyUsernameKey;
 static const void *kApolloProfileHeaderViewKey = &kApolloProfileHeaderViewKey;
@@ -5263,16 +5270,36 @@ static void ApolloProfileSetUserFollowed(NSString *username, BOOL follow, Apollo
     [[ApolloUserProfileCache sharedCache] updateFollowState:follow forUsername:name];
 }
 
+static BOOL ApolloNativeShowSubredditIconsForPosts(void);
+static NSAttributedString *ApolloAttributedTextByInsertingSubredditIcon(NSAttributedString *text, NSString *subreddit, UIImage *iconImage);
+
+// Re-inserts a Share as Image subreddit icon when Apollo replaces the byline
+// text of a node that carries one. Only nodes bound by
+// ApolloAvatarInsertSubredditIconIntoPostInfo carry the association, so every
+// other text node pays one associated-object lookup.
+static NSAttributedString *ApolloShareSubredditIconRewrite(id textNode, NSAttributedString *attributedText) {
+    NSArray *binding = objc_getAssociatedObject(textNode, kApolloShareSubredditIconKey);
+    if (binding.count != 2 || attributedText.length == 0) return nil;
+    if (!ApolloNativeShowSubredditIconsForPosts()) return nil;
+    NSAttributedString *result = ApolloAttributedTextByInsertingSubredditIcon(attributedText, binding[0], binding[1]);
+    if (result) ApolloLog(@"[UserAvatars] Share preview subreddit icon re-applied after text reset r/%@", binding[0]);
+    return result;
+}
+
 %hook ASTextNode
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
+    // Share as Image: keep a bound subreddit icon across Apollo's rewrites.
+    NSAttributedString *iconed = ApolloShareSubredditIconRewrite(self, attributedText);
+    if (iconed) attributedText = iconed;
+
     if (!sShowUserAvatars) {
-        %orig;
+        %orig(attributedText);
         return;
     }
 
     if ([objc_getAssociatedObject(self, kApolloAvatarApplyingTextKey) boolValue]) {
-        %orig;
+        %orig(attributedText);
         return;
     }
 
@@ -5288,7 +5315,7 @@ static void ApolloProfileSetUserFollowed(NSString *username, BOOL follow, Apollo
         return;
     }
 
-    %orig;
+    %orig(attributedText);
 }
 
 %end
@@ -5296,13 +5323,17 @@ static void ApolloProfileSetUserFollowed(NSString *username, BOOL follow, Apollo
 %hook ASTextNode2
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
+    // Share as Image: keep a bound subreddit icon across Apollo's rewrites.
+    NSAttributedString *iconed = ApolloShareSubredditIconRewrite(self, attributedText);
+    if (iconed) attributedText = iconed;
+
     if (!sShowUserAvatars) {
-        %orig;
+        %orig(attributedText);
         return;
     }
 
     if ([objc_getAssociatedObject(self, kApolloAvatarApplyingTextKey) boolValue]) {
-        %orig;
+        %orig(attributedText);
         return;
     }
 
@@ -5318,7 +5349,7 @@ static void ApolloProfileSetUserFollowed(NSString *username, BOOL follow, Apollo
         return;
     }
 
-    %orig;
+    %orig(attributedText);
 }
 
 %end
@@ -5526,53 +5557,74 @@ struct CDStruct_90e057aa { CGSize min; CGSize max; };
 // The preview node's view is never loaded (Apollo rasterizes the node tree),
 // so didLoad never fires — hook layoutSpecThatFits: like
 // ApolloShareAsImageGallery does. It runs on Texture's background layout
-// threads and fires repeatedly; gate to one main-queue application per node.
+// threads and fires repeatedly; gate to one main-queue application per node
+// per app activation. Apollo re-renders the preview when the app comes back
+// from the background, which can replace the byline we decorated, so each
+// activation bumps the generation and the next layout pass applies again
+// (idempotent: an already-iconed byline is left alone).
 static char kApolloAvatarSharePreviewAppliedKey;
+static NSUInteger sApolloSharePreviewGeneration = 1;
 
 // Apollo builds the preview's PostInfoNode with showSubredditIcon=NO — the
 // subredditIconNode is never created, so there is nothing to unhide. Mirror
 // the native icon by inserting it into the byline text in front of the
 // subreddit name, the same way the author avatar rides the username.
+//
+// Returns the byline with the icon inserted, or nil when the text doesn't
+// contain the subreddit or already carries the icon. Safe off the main thread
+// (it runs from the setAttributedText: hooks on Texture's layout threads).
+static NSAttributedString *ApolloAttributedTextByInsertingSubredditIcon(NSAttributedString *text, NSString *subreddit, UIImage *iconImage) {
+    if (text.length == 0 || subreddit.length == 0 || !iconImage) return nil;
+    // Case-insensitive: the model carries the lowercased subreddit name
+    // (e.g. "benfica") while the byline renders the display case
+    // ("Benfica").
+    NSRange range = [text.string rangeOfString:subreddit options:NSCaseInsensitiveSearch];
+    if (range.location == NSNotFound) return nil;
+
+    // Already iconed (attachment + spacer directly before the name)?
+    if (range.location >= 2 &&
+        [text attribute:kApolloShareSubredditIconMarkerAttributeName atIndex:range.location - 2 effectiveRange:nil]) {
+        return nil;
+    }
+
+    // Same font-scaled sizing as the author avatar attachment, so both
+    // icons in the byline come out the same size.
+    NSUInteger attrIndex = MIN(range.location, text.length - 1);
+    UIFont *font = [text attribute:NSFontAttributeName atIndex:attrIndex effectiveRange:nil];
+    if (![font isKindOfClass:[UIFont class]]) font = [UIFont systemFontOfSize:13.0];
+    CGFloat capHeight = font.capHeight > 0.0 ? font.capHeight : (font.pointSize * 0.7);
+    CGFloat lineHeight = font.lineHeight > 0.0 ? font.lineHeight : (font.pointSize * 1.2);
+    CGFloat diameter = MIN(ApolloFeedInlineAvatarDiameter,
+                           MIN(floor(lineHeight * 1.4), MAX(20.0, floor(capHeight * 2.25))));
+
+    NSTextAttachment *attachment = [[NSTextAttachment alloc] init];
+    attachment.image = ApolloCircularAvatarImage(iconImage, diameter);
+    attachment.bounds = CGRectMake(0.0, (capHeight - diameter) / 2.0, diameter, diameter);
+
+    NSDictionary *baseAttributes = [text attributesAtIndex:attrIndex effectiveRange:nil] ?: @{};
+    NSMutableAttributedString *attachmentString = [[NSMutableAttributedString alloc] initWithAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
+    [attachmentString addAttribute:kApolloShareSubredditIconMarkerAttributeName value:@YES range:NSMakeRange(0, attachmentString.length)];
+
+    NSMutableAttributedString *result = [[NSMutableAttributedString alloc] initWithAttributedString:text];
+    [result insertAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:baseAttributes] atIndex:range.location];
+    [result insertAttributedString:attachmentString atIndex:range.location];
+    return result;
+}
+
 static void ApolloAvatarInsertSubredditIconIntoPostInfo(id postInfo, NSString *subreddit, UIImage *iconImage) {
     if (!postInfo || subreddit.length == 0 || !iconImage) return;
     NSMutableArray *textNodes = [NSMutableArray array];
     ApolloCollectTextNodes(postInfo, [NSMutableSet set], textNodes, 0);
     for (id textNode in textNodes) {
         NSAttributedString *text = ApolloAttributedTextForNode(textNode);
-        if (text.length == 0) continue;
-        // Case-insensitive: the model carries the lowercased subreddit name
-        // (e.g. "benfica") while the byline renders the display case
-        // ("Benfica").
-        NSRange range = [text.string rangeOfString:subreddit options:NSCaseInsensitiveSearch];
-        if (range.location == NSNotFound) continue;
-
-        // Already iconed (attachment + spacer directly before the name)?
-        if (range.location >= 2 &&
-            [text attribute:kApolloAvatarAttachmentMarkerAttributeName atIndex:range.location - 2 effectiveRange:nil]) {
-            return;
-        }
-
-        // Same font-scaled sizing as the author avatar attachment, so both
-        // icons in the byline come out the same size.
-        NSUInteger attrIndex = MIN(range.location, text.length - 1);
-        UIFont *font = [text attribute:NSFontAttributeName atIndex:attrIndex effectiveRange:nil];
-        if (![font isKindOfClass:[UIFont class]]) font = [UIFont systemFontOfSize:13.0];
-        CGFloat capHeight = font.capHeight > 0.0 ? font.capHeight : (font.pointSize * 0.7);
-        CGFloat lineHeight = font.lineHeight > 0.0 ? font.lineHeight : (font.pointSize * 1.2);
-        CGFloat diameter = MIN(ApolloFeedInlineAvatarDiameter,
-                               MIN(floor(lineHeight * 1.4), MAX(20.0, floor(capHeight * 2.25))));
-
-        NSTextAttachment *attachment = [[NSTextAttachment alloc] init];
-        attachment.image = ApolloCircularAvatarImage(iconImage, diameter);
-        attachment.bounds = CGRectMake(0.0, (capHeight - diameter) / 2.0, diameter, diameter);
-
-        NSDictionary *baseAttributes = [text attributesAtIndex:attrIndex effectiveRange:nil] ?: @{};
-        NSMutableAttributedString *attachmentString = [[NSMutableAttributedString alloc] initWithAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
-        [attachmentString addAttribute:kApolloAvatarAttachmentMarkerAttributeName value:@YES range:NSMakeRange(0, attachmentString.length)];
-
-        NSMutableAttributedString *result = [[NSMutableAttributedString alloc] initWithAttributedString:text];
-        [result insertAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:baseAttributes] atIndex:range.location];
-        [result insertAttributedString:attachmentString atIndex:range.location];
+        if ([text.string rangeOfString:subreddit options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        // Bind the icon to this text node before writing: Apollo rebuilds the
+        // byline text when the app returns from the background (and on other
+        // appearance refreshes), which would silently drop the inserted icon.
+        // The setAttributedText: hooks re-insert it from this binding.
+        objc_setAssociatedObject(textNode, kApolloShareSubredditIconKey, @[ subreddit, iconImage ], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSAttributedString *result = ApolloAttributedTextByInsertingSubredditIcon(text, subreddit, iconImage);
+        if (!result) return;   // already iconed
         ApolloSetAttributedTextForNode(textNode, result);
         ApolloNodeSetNeedsLayout(textNode);
         ApolloLog(@"[UserAvatars] Share preview subreddit icon applied r/%@", subreddit);
@@ -5580,12 +5632,17 @@ static void ApolloAvatarInsertSubredditIconIntoPostInfo(id postInfo, NSString *s
     }
 }
 
-// Apollo's own "show subreddit icons on posts" setting — the share preview
-// should mirror the live byline, which follows this, not the tweak's user
-// avatar setting. Missing key = Apollo's default (icons on).
+// Apollo's own "show subreddit icons on posts" setting (Settings > Appearance
+// > Posts > Show Subreddit Icons) — the share preview should mirror the live
+// byline, which follows this, not the tweak's user avatar setting.
+//
+// A missing key means the user never touched the switch, which Apollo shows
+// as off (the key is written only once the switch is flipped). Treating
+// missing as on drew the icon into every share image for users who never
+// turned subreddit icons on, even though their feed shows none.
 static BOOL ApolloNativeShowSubredditIconsForPosts(void) {
     id value = [[NSUserDefaults standardUserDefaults] objectForKey:@"ShowSubredditIconsForPosts"];
-    return value ? [value boolValue] : YES;
+    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
 }
 
 static void ApolloAvatarApplySubredditIconToSharePreview(id postInfo, NSString *subreddit) {
@@ -5617,9 +5674,12 @@ static void ApolloAvatarApplySubredditIconToSharePreview(id postInfo, NSString *
 
 - (id)layoutSpecThatFits:(struct CDStruct_90e057aa)constrainedSize {
     if ((sShowUserAvatars || ApolloNativeShowSubredditIconsForPosts()) &&
-        ![objc_getAssociatedObject(self, &kApolloAvatarSharePreviewAppliedKey) boolValue]) {
+        [objc_getAssociatedObject(self, &kApolloAvatarSharePreviewAppliedKey) unsignedIntegerValue] !=
+            __atomic_load_n(&sApolloSharePreviewGeneration, __ATOMIC_RELAXED)) {
         // Synchronous flip: layout passes come in bursts on multiple threads.
-        objc_setAssociatedObject(self, &kApolloAvatarSharePreviewAppliedKey, (id)kCFBooleanTrue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &kApolloAvatarSharePreviewAppliedKey,
+                                 @(__atomic_load_n(&sApolloSharePreviewGeneration, __ATOMIC_RELAXED)),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak id weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             id node = weakSelf;
@@ -5628,8 +5688,10 @@ static void ApolloAvatarApplySubredditIconToSharePreview(id postInfo, NSString *
             BOOL hideUsernames = ApolloReadBoolIvar(node, "hideUsernames", NO);
             BOOL hideSubreddit = ApolloReadBoolIvar(node, "hideSubreddit", NO);
             NSString *username = ApolloUsernameFromCell(node, @"link");
-            ApolloLog(@"[UserAvatars] Share preview layout details=%d hideUsernames=%d hideSubreddit=%d u/%@ node=%p",
-                      includePostDetails, hideUsernames, hideSubreddit, username, node);
+            ApolloLog(@"[UserAvatars] Share preview layout details=%d hideUsernames=%d hideSubreddit=%d userAvatars=%d subredditIconsPref=%@ u/%@ node=%p",
+                      includePostDetails, hideUsernames, hideSubreddit, sShowUserAvatars,
+                      [[NSUserDefaults standardUserDefaults] objectForKey:@"ShowSubredditIconsForPosts"] ?: @"(unset)",
+                      username, node);
             // No author line without post details; no avatar when usernames
             // are hidden — the rendered text won't contain the author.
             if (!includePostDetails) return;
@@ -6366,6 +6428,8 @@ static void ApolloInlineAvatarReapplyAfterModelUpdate(NSString *fullName) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
         ApolloProfileScheduleTabAvatarRefresh(@"app active");
+        // Re-arm the Share as Image preview decoration (see SaveAsImagePreviewNode).
+        __atomic_add_fetch(&sApolloSharePreviewGeneration, 1, __ATOMIC_RELAXED);
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:@"com.christianselig.ApolloSpecificThemeChanged"
                                                       object:nil

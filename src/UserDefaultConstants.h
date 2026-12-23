@@ -949,6 +949,12 @@ static NSString *const UDKeyFeedGalleryEdgeSwipeNav = @"FeedGalleryEdgeSwipeNavi
 static NSString *const UDKeyGalleryAutoplayVideos = @"GalleryAutoplayVideos";
 static NSString *const UDKeyGalleryAutoplayGIFs = @"GalleryAutoplayGIFs";
 static NSString *const ApolloGalleryAutoplayMediaChangedNotification = @"ApolloGalleryAutoplayMediaChangedNotification";
+// Gallery View: a post shown full screen in the gallery viewer (the one you
+// open from a tile, or swipe to) is marked read, the same as opening it from the
+// feed. Default YES. Apollo's own "Disable Marking Posts Read" still wins. The
+// switch updates sGalleryMarkPostsRead, which is checked each time a page is
+// shown, so no change notification is needed. See ApolloGalleryImageViewer.m.
+static NSString *const UDKeyGalleryMarkPostsRead = @"GalleryMarkPostsRead";
 // Apollo's forward-swipe (right edge, plus the gallery edge-swipe hand-off)
 // re-opens the screen you last swiped back from, and that memory natively
 // survives unlimited feed scrolling. With this on, scrolling the feed a few

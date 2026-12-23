@@ -899,8 +899,13 @@ static const NSInteger kApolloFBChevronTag = 0xFB01;
 // A change to one of our own lists: write through the store, then insert / delete
 // just the rows that differ. Rows are told apart by what they show (unique, and
 // sorted both before and after), so an entry added again with other capitals
-// swaps its row for the new spelling.
+// swaps its row for the new spelling. With `animated` NO the table is simply
+// reloaded, which is what Apollo does for its own three lists.
 - (void)changeOwnList:(NSInteger)section with:(void (NS_NOESCAPE ^)(void))write {
+    [self changeOwnList:section animated:YES with:write];
+}
+
+- (void)changeOwnList:(NSInteger)section animated:(BOOL)animated with:(void (NS_NOESCAPE ^)(void))write {
     NSArray<NSString *> *before = _open[section] ? [self ownTitlesInSection:section] : @[];
     _applyingOwnChange = YES;
     @try {
@@ -925,17 +930,23 @@ static const NSInteger kApolloFBChevronTag = 0xFB01;
         [self performRowUpdates:^(UITableView *table) {
             if (deletes.count) [table deleteRowsAtIndexPaths:deletes withRowAnimation:UITableViewRowAnimationAutomatic];
             if (inserts.count) [table insertRowsAtIndexPaths:inserts withRowAnimation:UITableViewRowAnimationAutomatic];
-        } animated:YES completion:nil];
+        } animated:animated completion:nil];
     }
-    [self refreshHeadingForList:section animated:YES];
+    [self refreshHeadingForList:section animated:animated];
 }
 
+// Removing an item works like unfiltering one of Apollo's own: a light tap and
+// the row is gone with the swipe. Apollo answers its deletes with reloadData,
+// and an animated row delete here would collapse the row under the still-open
+// swipe action, leaving the red Unfilter button behind as a line across the
+// section for the length of the animation.
 - (void)deleteOwnItem:(NSInteger)item inSection:(NSInteger)section {
     NSArray<NSString *> *items = [self ownItemsInSection:section];
     if (item < 0 || (NSUInteger)item >= items.count) return;
     NSString *value = items[(NSUInteger)item];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     [self userWillChangeList:section];
-    [self changeOwnList:section with:^{
+    [self changeOwnList:section animated:NO with:^{
         if (section == ApolloFBSectionSubredditFilters) [ApolloPostFilterStore removeSubreddit:value];
         else [ApolloPostFilterStore removeNameSubstring:value];
     }];
@@ -1219,7 +1230,7 @@ static CGFloat ApolloFBFooterHeight(UITableView *tableView, UIView *footer) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForDeleteConfirmationButtonForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!ApolloFBScreenFor(self) || ApolloFBIsNativeSection(indexPath.section)) return %orig; // by section only
-    return @"Delete";
+    return @"Unfilter"; // both our lists filter, like Apollo's keyword and subreddit lists
 }
 
 // No section has a header label any more (each list's first row is its heading),

@@ -7,6 +7,7 @@
 
 #import "ApolloCommon.h"
 #import "ApolloShowHiddenPosts.h"
+#import "ApolloShowHiddenPostsMerge.h"
 #import "ApolloThemeRuntime.h"
 #import "ApolloWebJSON.h"
 #import "UserDefaultConstants.h"
@@ -20,7 +21,7 @@ enum {
 };
 
 static NSString *const kApolloSHPFooter =
-    @"Posts you hid show up again in subreddit feeds. That includes posts hidden by Hide Read Posts, Auto Hide Read Posts and Reddit's \"hide posts I voted on\" options. Home, Popular, All and multireddits still hide them.\n\nA subreddit's ••• menu changes this for that subreddit. Remember Per Subreddit keeps that choice after Apollo quits.";
+    @"Posts you hid show up again in subreddit feeds. That includes posts hidden by Hide Read Posts, Auto Hide Read Posts and Reddit's \"hide posts I voted on\" options. Home, Popular, All and multireddits still hide them. Reddit keeps a list of only your most recent 1,000 or so hidden posts. Apollo remembers the ones it has seen while this is on, so posts hidden before then may not come back.\n\nA subreddit's ••• menu changes this for that subreddit. Remember Per Subreddit keeps that choice after Apollo quits.";
 
 static const void *kApolloSHPCellsKey = &kApolloSHPCellsKey;
 
@@ -54,6 +55,7 @@ static UITableViewCell *ApolloSHPCell(UIViewController *vc, NSInteger row, UITab
                         BOOL on = ((UISwitch *)action.sender).isOn;
                         ApolloShowHiddenSetShowsInSubreddits(on);
                         [[NSUserDefaults standardUserDefaults] setBool:on forKey:UDKeyShowHiddenPostsInSubreddits];
+                        if (on) ApolloShowHiddenBuildIndexIfEnabled();
                     }] forControlEvents:UIControlEventValueChanged];
                 } else {
                     cell.textLabel.text = @"Remember Per Subreddit";

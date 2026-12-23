@@ -116,6 +116,7 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloSpinnerSafeArea.xm \
     $(SRC_DIR)/ApolloGatedSubreddit.m \
     $(SRC_DIR)/ApolloShowHiddenPosts.m \
+    $(SRC_DIR)/ApolloShowHiddenPostsMerge.m \
     $(SRC_DIR)/ApolloShowHiddenPostsHooks.xm \
     $(SRC_DIR)/ApolloShowHiddenPostsSettings.xm \
     $(SRC_DIR)/ApolloEmptyFeedNextPage.xm \
@@ -340,6 +341,7 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloOwnCommentFlair.xm \
     $(SRC_DIR)/ApolloFlairColors.xm \
     $(SRC_DIR)/ApolloBoldPostTitles.xm \
+    $(SRC_DIR)/ApolloPostTitleTags.xm \
     $(SRC_DIR)/ApolloNativeActionMenus.xm \
     $(SRC_DIR)/ApolloContextMenuPreviewTheme.xm \
     $(SRC_DIR)/ApolloPostPreviewWindowGuard.xm \

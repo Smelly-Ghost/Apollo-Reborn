@@ -18,17 +18,28 @@
 //      models). When the produced model is an RDKLink / RDKComment, read the
 //      four color keys from the JSON dict and (a) attach parsed UIColors onto
 //      every RDKFlair instance in the model's flair arrays via associated
-//      objects, and (b) record them in a text-keyed fallback cache (covers
-//      plain-text flairs that Apollo rebuilds as fresh RDKFlair instances).
+//      objects, and (b) record a per-POST color record (link flair + author
+//      flair colors and their texts) keyed by the model's fullname.
 //   2. Hook _TtC6Apollo9FlairNode (Swift) didLoad / didEnterPreloadState. Read
 //      the node's `flairs` (Swift Array<RDKFlair>) and `contentNodes`
 //      (Swift Array<ASDisplayNode>) ivars, look up the recovered colors, and —
 //      only when the toggle is on — paint the pill background + corner radius
 //      and rewrite each text node's foreground color.
 //
+// Finding the colors for a FlairNode: the RDKFlair objects Apollo renders are
+// almost never the instances the JSON produced (device logs: 6 of ~880 flairs),
+// so the per-instance annotation alone is not enough. The node walks up its
+// supernodes to the cell that owns it (an ivar `link` -> RDKLink or `comment`
+// -> RDKComment), looks up that post/comment's record, and picks the link or
+// author half by matching the flair's text. It used to fall back to a cache
+// keyed only by flair TEXT (shared across every post, so a subreddit that colors
+// the same flair differently per post showed the wrong shade) and then to a
+// color generated from a hash of the text (so flairs Reddit leaves uncolored,
+// ~95% of user flairs, got made-up colors). Both fallbacks are gone.
+//
 // Gated behind sEnableFlairColors (General settings → "Color Flairs", default
-// off). When off or when no color was recovered, Apollo's default styling is
-// left untouched.
+// off). When off, or when Reddit sent no color for that flair, Apollo's default
+// styling is left untouched.
 
 #import "ApolloCommon.h"
 #import "ApolloHolidayEffects.h"
@@ -72,46 +83,52 @@ static char kApolloFlairTextColorKey;
 static char kApolloFlairTextNodeForegroundKey;
 // Attached to a FlairNode the first time we successfully resolve its colors,
 // memoizing the exact background + text color. Every later reapply (app
-// foreground, re-display) reuses these instead of re-resolving — otherwise the
-// post-foreground path, where the RDKFlair associated colors are gone and
-// richtext flairs have a nil text cache key, falls through to the generated
-// hash color and the flair drifts to a wrong shade (e.g. purple -> teal).
+// foreground, re-display) reuses these instead of re-resolving, so a flair
+// keeps the color it first got even if its cell is torn down and rebuilt.
 static char kApolloFlairNodeResolvedBackgroundKey;
 static char kApolloFlairNodeResolvedTextKey;
 // Guards the re-tag/recolor pass inside the setBackgroundColor: chokepoint so a
 // nested background/text write can't re-enter it.
 static char kApolloFlairReentrancyKey;
 
-#pragma mark - Fallback cache (text -> colors)
+#pragma mark - Per-post color records
 
-// Plain-text flairs (no richtext) are sometimes rebuilt by Apollo as fresh
-// RDKFlair instances that never passed through our deserialization hook, so the
-// associated-object link is lost. As a secondary lookup we remember the colors
-// keyed by normalized flair text. Collisions across subreddits are possible but
-// low-stakes (a flair occasionally taking the wrong shade), and the primary
-// instance-identity path handles richtext flairs precisely.
-static NSCache<NSString *, NSArray *> *sApolloFlairColorCache;
+// What one post/comment's JSON said about its flairs. Colors are nil when
+// Reddit sent none ("", "transparent", missing). Texts are normalized
+// (trimmed, lowercased) and used only to tell the link flair from the author
+// flair on a post cell, which can show both.
+@interface ApolloFlairColorRecord : NSObject
+@property (nonatomic, strong) UIColor *linkBackground;
+@property (nonatomic, strong) UIColor *linkText;
+@property (nonatomic, strong) UIColor *authorBackground;
+@property (nonatomic, strong) UIColor *authorText;
+@property (nonatomic, copy) NSSet<NSString *> *linkTexts;
+@property (nonatomic, copy) NSSet<NSString *> *authorTexts;
+@property (nonatomic, assign) BOOL hasLinkFlair;
+@property (nonatomic, assign) BOOL hasAuthorFlair;
+@end
+
+@implementation ApolloFlairColorRecord
+@end
+
+// Keyed by fullname ("t3_abc" / "t1_def"). Apollo hands cells model instances
+// that are not always the ones Mantle built (copies, refreshed listings), so
+// the record is found by fullname rather than by object identity. Each fetch
+// of a post overwrites its record, so a mod recoloring a flair takes effect on
+// the next load.
+static NSCache<NSString *, ApolloFlairColorRecord *> *sApolloFlairRecords;
+static char kApolloFlairModelRecordKey;
 
 static NSString *ApolloFlairNormalizedText(NSString *text) {
     if (![text isKindOfClass:[NSString class]]) return nil;
+    // Reddit's JSON can carry HTML-escaped flair text; RDKFlair holds it decoded.
+    if ([text rangeOfString:@"&"].location != NSNotFound) {
+        text = [[[text stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"]
+                       stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"]
+                       stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
+    }
     NSString *trimmed = [[text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     return trimmed.length > 0 ? trimmed : nil;
-}
-
-static void ApolloFlairCacheColors(NSString *text, UIColor *background, UIColor *textColor) {
-    NSString *key = ApolloFlairNormalizedText(text);
-    if (!key || !background) return;
-    [sApolloFlairColorCache setObject:@[background, textColor ?: (id)[NSNull null]] forKey:key];
-}
-
-static BOOL ApolloFlairCachedColors(NSString *text, UIColor **outBackground, UIColor **outTextColor) {
-    NSString *key = ApolloFlairNormalizedText(text);
-    if (!key) return NO;
-    NSArray *pair = [sApolloFlairColorCache objectForKey:key];
-    if (pair.count != 2) return NO;
-    if (outBackground) *outBackground = pair[0];
-    if (outTextColor) *outTextColor = (pair[1] == [NSNull null]) ? nil : pair[1];
-    return YES;
 }
 
 #pragma mark - Color parsing
@@ -199,7 +216,6 @@ static void ApolloFlairAnnotate(NSArray *flairs, UIColor *background, UIColor *t
     for (id flair in flairs) {
         objc_setAssociatedObject(flair, &kApolloFlairBackgroundColorKey, background, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(flair, &kApolloFlairTextColorKey, textColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        ApolloFlairCacheColors(ApolloFlairText(flair), background, textColor);
     }
 }
 
@@ -220,87 +236,190 @@ static NSDictionary *ApolloFlairFlairSource(NSDictionary *json) {
     return json;
 }
 
+// Text of a Reddit richtext array: the "t" of every text element, joined.
+// Emoji elements carry no text, which matches RDKFlair.text being nil for them.
+static NSString *ApolloFlairRichtextText(id richtext) {
+    if (![richtext isKindOfClass:[NSArray class]]) return nil;
+    NSMutableString *out = [NSMutableString string];
+    for (id element in (NSArray *)richtext) {
+        if (![element isKindOfClass:[NSDictionary class]]) continue;
+        id t = ((NSDictionary *)element)[@"t"];
+        if ([t isKindOfClass:[NSString class]]) [out appendString:t];
+    }
+    return out;
+}
+
+static NSSet<NSString *> *ApolloFlairTextSet(NSArray *candidates) {
+    NSMutableSet *set = [NSMutableSet set];
+    for (id candidate in candidates) {
+        NSString *key = ApolloFlairNormalizedText(candidate);
+        if (key) [set addObject:key];
+    }
+    return set;
+}
+
+static NSString *ApolloFlairFullName(NSDictionary *json, BOOL isLink) {
+    id name = json[@"name"];
+    if ([name isKindOfClass:[NSString class]] && [(NSString *)name length] > 0) return name;
+    id identifier = json[@"id"];
+    if ([identifier isKindOfClass:[NSString class]] && [(NSString *)identifier length] > 0)
+        return [(isLink ? @"t3_" : @"t1_") stringByAppendingString:identifier];
+    return nil;
+}
+
+// Fullname of a rendered model, for the record lookup.
+static NSString *ApolloFlairModelFullName(id model, BOOL isLink) {
+    NSString *fullName = ApolloFlairStringProperty(model, @selector(fullName));
+    if (fullName.length > 0) return fullName;
+    NSString *identifier = ApolloFlairStringProperty(model, @selector(identifier));
+    if (identifier.length > 0) return [(isLink ? @"t3_" : @"t1_") stringByAppendingString:identifier];
+    return nil;
+}
+
 static void ApolloFlairRecoverColors(id model, NSDictionary *rawJson, BOOL isLink) {
     NSDictionary *json = ApolloFlairFlairSource(rawJson);
     if (![json isKindOfClass:[NSDictionary class]]) return;
 
+    ApolloFlairColorRecord *record = [ApolloFlairColorRecord new];
+
     if (isLink) {
         UIColor *linkBG = ApolloFlairColorFromHex(json[@"link_flair_background_color"]);
+        UIColor *linkText = linkBG ? ApolloFlairTextColorForMode(json[@"link_flair_text_color"]) : nil;
+        record.linkBackground = linkBG;
+        record.linkText = linkText;
+        record.linkTexts = ApolloFlairTextSet(@[ json[@"link_flair_text"] ?: [NSNull null],
+                                                ApolloFlairRichtextText(json[@"link_flair_richtext"]) ?: [NSNull null] ]);
+        record.hasLinkFlair = record.linkTexts.count > 0 ||
+                              ([json[@"link_flair_richtext"] isKindOfClass:[NSArray class]] && [json[@"link_flair_richtext"] count] > 0);
         if (linkBG) {
-            UIColor *linkText = ApolloFlairTextColorForMode(json[@"link_flair_text_color"]);
             ApolloFlairAnnotate(ApolloFlairArrayProperty(model, @selector(linkFlair)), linkBG, linkText);
             ApolloFlairAnnotate(ApolloFlairArrayProperty(model, @selector(linkFlairRichText)), linkBG, linkText);
-            ApolloFlairCacheColors(ApolloFlairStringProperty(model, @selector(linkFlairText)), linkBG, linkText);
         }
     }
 
     UIColor *authorBG = ApolloFlairColorFromHex(json[@"author_flair_background_color"]);
+    UIColor *authorText = authorBG ? ApolloFlairTextColorForMode(json[@"author_flair_text_color"]) : nil;
+    record.authorBackground = authorBG;
+    record.authorText = authorText;
+    record.authorTexts = ApolloFlairTextSet(@[ json[@"author_flair_text"] ?: [NSNull null],
+                                              ApolloFlairRichtextText(json[@"author_flair_richtext"]) ?: [NSNull null] ]);
+    record.hasAuthorFlair = record.authorTexts.count > 0 ||
+                            ([json[@"author_flair_richtext"] isKindOfClass:[NSArray class]] && [json[@"author_flair_richtext"] count] > 0);
     if (authorBG) {
-        UIColor *authorText = ApolloFlairTextColorForMode(json[@"author_flair_text_color"]);
         ApolloFlairAnnotate(ApolloFlairArrayProperty(model, @selector(authorFlair)), authorBG, authorText);
         ApolloFlairAnnotate(ApolloFlairArrayProperty(model, @selector(authorFlairRichtext)), authorBG, authorText);
-        ApolloFlairCacheColors(ApolloFlairStringProperty(model, @selector(authorFlairPlaintext)), authorBG, authorText);
     }
+
+    if (!record.hasLinkFlair && !record.hasAuthorFlair) return;
+    objc_setAssociatedObject(model, &kApolloFlairModelRecordKey, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSString *fullName = ApolloFlairFullName(json, isLink);
+    if (fullName) [sApolloFlairRecords setObject:record forKey:fullName];
 }
 
 #pragma mark - Application (FlairNode render)
 
-// When Reddit didn't assign a flair color (many subreddits leave the default),
-// generate a stable, readable color from the flair text so the pill still pops.
-// Same text always yields the same color (deterministic FNV-1a hash -> hue).
-static BOOL ApolloFlairGeneratedColors(NSString *text, UIColor **outBackground, UIColor **outTextColor) {
-    NSString *key = ApolloFlairNormalizedText(text);
-    if (!key) return NO;
-
-    // FNV-1a over the UTF-8 bytes for a well-distributed, stable hash.
-    uint32_t hash = 2166136261u;
-    const char *bytes = key.UTF8String;
-    for (const char *p = bytes; p && *p; p++) {
-        hash ^= (uint8_t)(*p);
-        hash *= 16777619u;
+// The post or comment that owns a FlairNode: the first supernode carrying a
+// `link` (RDKLink) or `comment` (RDKComment) ivar — the feed/comment cell
+// nodes and the comments-view post header all do. nil when the node is not in
+// a cell yet (no supernode) or sits somewhere without a model.
+static id ApolloFlairOwnerModel(id node, BOOL *outIsLink) {
+    id current = node;
+    for (NSUInteger depth = 0; current && depth < 16; depth++) {
+        // Only cell nodes: a `link` ivar elsewhere (e.g. a link button) can be a
+        // Swift value (URL/String), which is not an object to message.
+        if (![NSStringFromClass(object_getClass(current)) hasSuffix:@"CellNode"]) {
+            current = ApolloFlairPerformObject(current, @selector(supernode));
+            continue;
+        }
+        Class linkClass = ApolloClassRDKLink;
+        Class commentClass = ApolloClassRDKComment;
+        // Comment first: a comment cell may also hold its parent post in a
+        // `link` ivar, and a comment's author flair must use the comment's record.
+        id comment = ApolloObjectIvar(current, "comment");
+        if (commentClass && [comment isKindOfClass:commentClass]) {
+            if (outIsLink) *outIsLink = NO;
+            return comment;
+        }
+        id link = ApolloObjectIvar(current, "link");
+        if (linkClass && [link isKindOfClass:linkClass]) {
+            if (outIsLink) *outIsLink = YES;
+            return link;
+        }
+        current = ApolloFlairPerformObject(current, @selector(supernode));
     }
-
-    CGFloat hue = (hash % 360) / 360.0;
-    CGFloat saturation = 0.55;
-    CGFloat brightness = 0.62; // mid brightness reads well under white text
-
-    UIColor *background = [UIColor colorWithHue:hue saturation:saturation brightness:brightness alpha:1.0];
-
-    // Choose black/white text by perceived luminance for contrast safety.
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    [background getRed:&r green:&g blue:&b alpha:&a];
-    CGFloat luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    UIColor *textColor = (luminance > 0.6) ? [UIColor colorWithRed:0.10 green:0.10 blue:0.11 alpha:1.0]
-                                           : [UIColor whiteColor];
-
-    if (outBackground) *outBackground = background;
-    if (outTextColor) *outTextColor = textColor;
-    return YES;
+    return nil;
 }
 
-// Resolve the recovered colors for a FlairNode: prefer the precise associated
-// objects on its flair instances, fall back to the text-keyed cache.
-static BOOL ApolloFlairResolveColors(NSArray *flairs, UIColor **outBackground, UIColor **outTextColor) {
-    if (![flairs isKindOfClass:[NSArray class]]) return NO;
+// Normalized text of the flair pieces a FlairNode renders (RDKFlair.text of
+// each piece, joined), to match against the record's link/author texts.
+static NSString *ApolloFlairNodeText(NSArray *flairs) {
+    NSMutableString *out = [NSMutableString string];
+    for (id flair in flairs) {
+        NSString *text = ApolloFlairText(flair);
+        if (text) [out appendString:text];
+    }
+    return ApolloFlairNormalizedText(out);
+}
 
+typedef NS_ENUM(NSInteger, ApolloFlairResolution) {
+    ApolloFlairResolutionUnknown = 0, // can't tell yet (no owner/record): try again later
+    ApolloFlairResolutionNoColor,     // Reddit sent no color: leave Apollo's styling
+    ApolloFlairResolutionColor,
+};
+
+// Resolve the colors Reddit assigned to the flair this FlairNode renders.
+static ApolloFlairResolution ApolloFlairResolveColors(id node, NSArray *flairs, UIColor **outBackground, UIColor **outTextColor) {
+    if (![flairs isKindOfClass:[NSArray class]] || flairs.count == 0) return ApolloFlairResolutionUnknown;
+
+    // 1. The owning post/comment's record.
+    BOOL ownerIsLink = NO;
+    id owner = ApolloFlairOwnerModel(node, &ownerIsLink);
+    ApolloFlairColorRecord *record = nil;
+    if (owner) {
+        record = objc_getAssociatedObject(owner, &kApolloFlairModelRecordKey);
+        if (!record) {
+            NSString *fullName = ApolloFlairModelFullName(owner, ownerIsLink);
+            if (fullName) record = [sApolloFlairRecords objectForKey:fullName];
+        }
+    }
+    if (record) {
+        NSString *text = ApolloFlairNodeText(flairs);
+        BOOL matchesLink = record.hasLinkFlair && text && [record.linkTexts containsObject:text];
+        BOOL matchesAuthor = record.hasAuthorFlair && text && [record.authorTexts containsObject:text];
+        BOOL isLinkFlair;
+        if (matchesLink != matchesAuthor) {
+            isLinkFlair = matchesLink;
+        } else if (record.hasLinkFlair != record.hasAuthorFlair) {
+            // Text didn't decide (emoji-only, or same text on both): only one
+            // kind of flair exists on this model.
+            isLinkFlair = record.hasLinkFlair;
+        } else if (matchesLink && matchesAuthor &&
+                   [record.linkBackground isEqual:record.authorBackground] &&
+                   [record.linkText isEqual:record.authorText]) {
+            isLinkFlair = YES; // same text and same colors: either half is right
+        } else {
+            ApolloLog(@"[FlairColors] Can't tell link from author flair (owner %@, text length %lu)",
+                      ownerIsLink ? @"post" : @"comment", (unsigned long)text.length);
+            return ApolloFlairResolutionUnknown;
+        }
+        UIColor *background = isLinkFlair ? record.linkBackground : record.authorBackground;
+        if (!background) return ApolloFlairResolutionNoColor;
+        if (outBackground) *outBackground = background;
+        if (outTextColor) *outTextColor = isLinkFlair ? record.linkText : record.authorText;
+        return ApolloFlairResolutionColor;
+    }
+
+    // 2. No owner/record: the exact RDKFlair instance from JSON, when Apollo
+    // renders that instance itself (its own colors, never another post's).
     for (id flair in flairs) {
         UIColor *background = objc_getAssociatedObject(flair, &kApolloFlairBackgroundColorKey);
         if (background) {
             if (outBackground) *outBackground = background;
             if (outTextColor) *outTextColor = objc_getAssociatedObject(flair, &kApolloFlairTextColorKey);
-            return YES;
+            return ApolloFlairResolutionColor;
         }
     }
-
-    for (id flair in flairs) {
-        UIColor *background = nil, *textColor = nil;
-        if (ApolloFlairCachedColors(ApolloFlairText(flair), &background, &textColor)) {
-            if (outBackground) *outBackground = background;
-            if (outTextColor) *outTextColor = textColor;
-            return YES;
-        }
-    }
-    return NO;
+    return ApolloFlairResolutionUnknown;
 }
 
 static void ApolloFlairSetBackground(id node, UIColor *background) {
@@ -422,21 +541,17 @@ static void ApolloFlairApply(id node, BOOL allowTextRecolor) {
     NSArray *flairs = ApolloFlairSwiftArrayIvar(node, "flairs");
     if (flairs.count == 0) return;
 
-    // Reuse the colors we resolved the first time for this node. This is what
-    // keeps the color stable across app foreground / re-display: on those paths
-    // the precise RDKFlair associations are gone and richtext flairs have a nil
-    // text cache key, so a fresh resolve would miss and fall to the generated
-    // hash color (wrong shade). Memoizing avoids that drift entirely.
+    // Reuse the colors we resolved the first time for this node, so the color
+    // stays stable across app foreground / re-display without re-walking the
+    // supernode chain.
     UIColor *background = objc_getAssociatedObject(node, &kApolloFlairNodeResolvedBackgroundKey);
     UIColor *textColor = objc_getAssociatedObject(node, &kApolloFlairNodeResolvedTextKey);
 
     if (!background) {
-        // Prefer Reddit's assigned color; otherwise generate a stable color from
-        // the flair text so flairs still stand out in subreddits that set none.
-        if (!ApolloFlairResolveColors(flairs, &background, &textColor) || !background) {
-            NSString *text = ApolloFlairText(flairs.firstObject);
-            if (!ApolloFlairGeneratedColors(text, &background, &textColor) || !background) return;
-        }
+        // Reddit's assigned color for this exact post/comment, or nothing:
+        // a flair Reddit left uncolored keeps Apollo's default styling. Unknown
+        // (not in a cell yet) is retried on the next lifecycle callback.
+        if (ApolloFlairResolveColors(node, flairs, &background, &textColor) != ApolloFlairResolutionColor || !background) return;
         objc_setAssociatedObject(node, &kApolloFlairNodeResolvedBackgroundKey, background, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(node, &kApolloFlairNodeResolvedTextKey, textColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -642,6 +757,6 @@ static void ApolloFlairRecoverForModel(id model, NSDictionary *json) {
 #pragma mark - Constructor
 
 %ctor {
-    sApolloFlairColorCache = [NSCache new];
-    sApolloFlairColorCache.countLimit = 512;
+    sApolloFlairRecords = [NSCache new];
+    sApolloFlairRecords.countLimit = 4000;
 }

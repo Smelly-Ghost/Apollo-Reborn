@@ -175,11 +175,65 @@ static void ApolloMediaHideDuoSnapshot(UIPresentationController *presentation) {
 
 %end
 
+// Album GIFs resume when you swipe back to them.
+//
+// Each album page is its own MediaViewerController, and UIPageViewController
+// keeps the neighbours alive. Leaving a page, Apollo's own viewWillDisappear:
+// pauses that page's GIF player (setRate:0 at 0x10034d3d0), but nothing plays
+// it again when the page comes back, and the GIF's play/pause button is never
+// told: it keeps showing Pause over a frozen frame until it is tapped twice.
+// Remember a GIF that was playing as its page left and, when the same page
+// appears again, put it back at the rate it had. A GIF the user paused with
+// the button stays paused (its rate was already 0). Videos keep Apollo's
+// behaviour: their controls show the paused state correctly.
+static const void *kApolloAlbumGIFResumeRateKey = &kApolloAlbumGIFResumeRateKey;
+
+static AVPlayer *ApolloAlbumGIFPlayer(UIViewController *viewer) {
+    id player = ApolloObjectIvar(viewer, "player");
+    if (![player isKindOfClass:[AVPlayer class]]) return nil;
+    // GIF pages carry the GIF play/pause button; videos use VideoControlsView.
+    // Failing that, a looping player (Apollo's GIF createPlayer path sets
+    // actionAtItemEnd None) with no video controls is a GIF too.
+    if ([ApolloObjectIvar(viewer, "gifPlayPauseButton") isKindOfClass:[UIButton class]]) return player;
+    if (!ApolloObjectIvar(viewer, "videoControlsView") &&
+        ((AVPlayer *)player).actionAtItemEnd == AVPlayerActionAtItemEndNone) return player;
+    return nil;
+}
+
 %hook _TtC6Apollo21MediaViewerController
 
 - (void)viewDidLoad {
     %orig;
     ApolloMediaPrepareTransparentWrapper((UIViewController *)self);
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    UIViewController *viewer = (UIViewController *)self;
+    AVPlayer *player = ApolloAlbumGIFPlayer(viewer);
+    float rate = player.rate;
+    objc_setAssociatedObject(viewer, kApolloAlbumGIFResumeRateKey, rate > 0.0f ? @(rate) : nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    %orig;
+    if (rate > 0.0f) {
+        ApolloLog(@"[AlbumGIFResume] page %p left while playing (rate %.2f); Apollo paused it, rate now %.2f",
+                  viewer, rate, player.rate);
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    UIViewController *viewer = (UIViewController *)self;
+    NSNumber *saved = objc_getAssociatedObject(viewer, kApolloAlbumGIFResumeRateKey);
+    if (!saved) return;
+    objc_setAssociatedObject(viewer, kApolloAlbumGIFResumeRateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AVPlayer *player = ApolloAlbumGIFPlayer(viewer);
+    if (!player || player.rate > 0.0f || !viewer.viewIfLoaded.window) {
+        ApolloLog(@"[AlbumGIFResume] page %p back; nothing to resume (player=%p rate=%.2f)",
+                  viewer, player, player.rate);
+        return;
+    }
+    ApolloLog(@"[AlbumGIFResume] page %p back; resuming its GIF at rate %.2f", viewer, saved.floatValue);
+    player.rate = saved.floatValue;
 }
 
 - (void)scrollViewPanned:(UIPanGestureRecognizer *)recognizer {

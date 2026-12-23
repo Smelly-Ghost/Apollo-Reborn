@@ -880,6 +880,14 @@ static char kApolloNeutralNavigationTitleKey;
 static BOOL ApolloNeutralNavigationTitle(UIView *view) {
     if (!IsLiquidGlass()) return NO;
     for (UIView *ancestor = view; ancestor; ancestor = ancestor.superview) {
+        // What a text field draws (its placeholder, typed text and clear
+        // button) is never a title, even when the field sits inside one. The
+        // Search tab's titleView is a whole UISearchBar, so its field and
+        // placeholder label are descendants of the tagged bar; without this
+        // stop, any later recolour of the placeholder label (seen after the
+        // app returns from the background) went through the UILabel hooks
+        // below and came out in the bright chrome colour.
+        if ([ancestor isKindOfClass:UITextField.class]) return NO;
         if (objc_getAssociatedObject(ancestor, &kApolloNeutralNavigationTitleKey)) return YES;
     }
     return NO;
@@ -1061,6 +1069,10 @@ static void ApplyThemeToNavigationTitleContent(UIView *view, ApolloThemeFont tar
         }
     } else if (ViewIsFontRefreshable(view)) {
         RefreshFontOnTextControl(view, target);
+        // Don't walk into a text field: its placeholder label would get the
+        // title colour (see ApolloNeutralNavigationTitle). The field keeps
+        // UIKit's dimmed placeholder colour.
+        if ([view isKindOfClass:UITextField.class]) return;
     }
     for (UIView *subview in view.subviews) {
         ApplyThemeToNavigationTitleContent(subview, target, primaryColor);

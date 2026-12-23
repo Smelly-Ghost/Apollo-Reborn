@@ -48,12 +48,24 @@ strip_substrate_arm64e_in_app() {
 strip_substrate_arm64e_in_ipa() {
     local ipa="$1"
     local work
+
+    # unzip and zip below run inside the scratch dir, so a relative path (e.g.
+    # build-ipa.sh's cyan path with `-o packages/Foo.ipa`) would point into
+    # that dir instead of at the IPA. Resolve it against the caller's cwd first.
+    if [[ ! -f "$ipa" ]]; then
+        echo "Error: IPA for slice fix not found: $ipa" >&2
+        return 1
+    fi
+    ipa="$(cd "$(dirname "$ipa")" && pwd)/$(basename "$ipa")"
+
     work="$(mktemp -d)"
 
+    # A bundled arm64e slice aborts launch on arm64e iOS 26 devices, so not
+    # being able to check is a build failure, not a warning.
     if ! (cd "$work" && unzip -q "$ipa"); then
-        echo "Warning: could not unzip IPA for slice fix; leaving as-is."
+        echo "Error: could not unzip IPA for slice fix: $ipa" >&2
         rm -rf "$work"
-        return 0
+        return 1
     fi
 
     local app_bundle

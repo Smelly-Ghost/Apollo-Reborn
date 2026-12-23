@@ -2968,9 +2968,15 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                       isOn:^BOOL { return sGalleryAutoplayGIFs; }
                                   onToggle:^(UISwitch *sender) { [weakSelf galleryAutoplayGIFsSwitchToggled:sender]; }];
 
+    ApolloSettingsRow *galleryMarkRead =
+        [ApolloSettingsRow switchRowWithID:@"media.galleryMarkPostsRead"
+                                     title:@"Mark Read in Gallery View"
+                                      isOn:^BOOL { return sGalleryMarkPostsRead; }
+                                  onToggle:^(UISwitch *sender) { [weakSelf galleryMarkPostsReadSwitchToggled:sender]; }];
+
     return [ApolloSettingsSection sectionWithTitle:@"Browsing"
-                                            footer:@"Swipe Through Feed Galleries: page through a gallery post's images without leaving the feed.\n\nSwipe Past Gallery to Navigate: at the first or last image, keep swiping to use your normal post swipes (vote, save, back or forward) instead of bouncing. From any image, a swipe that starts at the screen edge goes back or forward. Off by default.\n\nSwipe Up for Comments: in the fullscreen media viewer, swipe up or tap the comments button to open comments over the media. Off by default.\n\nPlay Videos / GIFs in Gallery View: video and GIF tiles play silently while they're on screen; tap one for the full-size viewer with sound. Paused in Low Power Mode."
-                                              rows:@[ feedGalleries, edgeSwipeNav, swipeComments, galleryAutoplayVideos, galleryAutoplayGIFs ]];
+                                            footer:@"Swipe Through Feed Galleries: page through a gallery post's images without leaving the feed.\n\nSwipe Past Gallery to Navigate: at the first or last image, keep swiping to use your normal post swipes (vote, save, back or forward) instead of bouncing. From any image, a swipe that starts at the screen edge goes back or forward. Off by default.\n\nSwipe Up for Comments: in the fullscreen media viewer, swipe up or tap the comments button to open comments over the media. Off by default.\n\nPlay Videos / GIFs in Gallery View: video and GIF tiles play silently while they're on screen; tap one for the full-size viewer with sound. Paused in Low Power Mode.\n\nMark Read in Gallery View: a post you open full screen in Gallery View, or swipe to there, is marked read, just like opening it from the feed. Off here, or with Disable Marking Posts Read on, Gallery View leaves posts unread."
+                                              rows:@[ feedGalleries, edgeSwipeNav, swipeComments, galleryAutoplayVideos, galleryAutoplayGIFs, galleryMarkRead ]];
 }
 
 // NSFW Media. Lives here rather than in Apollo's native Filters & Blocks screen:
@@ -5569,6 +5575,12 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
     sGalleryAutoplayGIFs = sender.isOn;
     [[NSUserDefaults standardUserDefaults] setBool:sGalleryAutoplayGIFs forKey:UDKeyGalleryAutoplayGIFs];
     [[NSNotificationCenter defaultCenter] postNotificationName:ApolloGalleryAutoplayMediaChangedNotification object:nil];
+}
+
+- (void)galleryMarkPostsReadSwitchToggled:(UISwitch *)sender {
+    sGalleryMarkPostsRead = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sGalleryMarkPostsRead forKey:UDKeyGalleryMarkPostsRead];
+    ApolloLog(@"[Gallery] Mark Read in Gallery View -> %d", sender.isOn);
 }
 
 - (void)feedGalleryEdgeSwipeNavSwitchToggled:(UISwitch *)sender {

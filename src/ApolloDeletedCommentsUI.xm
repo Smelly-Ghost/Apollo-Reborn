@@ -370,8 +370,8 @@ static BOOL ApolloDeletedCommentsCellNodeIsDeletedPlaceholder(id cellNode) {
     return ApolloDeletedCommentsCommentMatchesDeletedPlaceholder(comment, classification);
 }
 
-// Passive-mode scoping: with the global toggle off, only threads whose
-// per-thread override is active may render treatment. The registries are
+// Per-thread scoping: only threads whose override is active may render
+// treatment. The registries are
 // global and outlive a cleared override, so without this a stale entry could
 // stamp chips in a non-overridden thread while some other thread's override
 // is live. When the comment's linkID can't be read, fall back to the coarse
@@ -384,7 +384,7 @@ static BOOL ApolloDeletedCommentsTreatmentAllowedForComment(RDKComment *comment)
         } @catch (__unused NSException *e) {}
     }
     if (![linkID isKindOfClass:[NSString class]] || linkID.length == 0) return YES;
-    return ApolloDeletedCommentsActiveForLink(linkID);
+    return ApolloDeletedCommentsHasThreadOverride(linkID);
 }
 
 static BOOL ApolloDeletedCommentsCellNodeShouldShowDeletedTreatment(id cellNode) {
@@ -2470,6 +2470,9 @@ static void ApolloDeletedCommentsApplyStaticPlaceholderChip(id cellNode, NSArray
 // yet. (Whether it is currently collapsed is handled by the caller.)
 static BOOL ApolloDeletedCommentsCommentArmedForReveal(RDKComment *comment) {
     if (!ApolloDeletedCommentsFeatureActive() || !sTapToRevealDeletedComments || !comment) return NO;
+    // Active only says that some thread has it on. In a thread where it was hidden
+    // again, the tap belongs to Apollo.
+    if (!ApolloDeletedCommentsTreatmentAllowedForComment(comment)) return NO;
     NSString *fullName = ApolloDeletedCommentsFullNameForComment(comment);
     if (fullName.length == 0) return NO;
     ApolloDeletedCommentClassification classification =
@@ -3929,6 +3932,10 @@ static void ApolloDeletedCommentsApplyRecoveredArchiveToVisibleCell(id cellNode,
     RDKComment *comment = ApolloDeletedCommentsCommentFromCellNode(cellNode);
     NSString *fullName = ApolloDeletedCommentsFullNameForComment(comment);
     if (fullName.length == 0) return;
+    // The archived copies outlive the thread's override. Without this, opening a
+    // post again put its recovered text back before anyone asked for it, in a row
+    // still sized for Reddit's one-line stub.
+    if (!ApolloDeletedCommentsFeatureActive() || !ApolloDeletedCommentsTreatmentAllowedForComment(comment)) return;
     NSString *archivedBody = ApolloDeletedCommentsRecoverableArchivedBody(archived);
     if (archivedBody.length == 0) return;
     if (!ApolloDeletedCommentsCellNodeShouldShowDeletedTreatment(cellNode) &&
@@ -4684,7 +4691,7 @@ static void ApolloDeletedCommentsAdoptRawDeletedStubIfNeeded(id cellNode) {
     NSString *fullName = ApolloDeletedCommentsFullNameForComment(comment);
     if (fullName.length == 0) return;
     // Per-thread gate: FeatureActive() is YES session-wide as soon as ANY thread
-    // has a passive/override enable, so without this a raw stub in an
+    // has an override, so without this a raw stub in an
     // un-enabled thread would get adopted + un-collapsed. TreatmentAllowedForComment
     // checks the comment's own linkID against the active set (same gate the
     // rest of the module uses via CellNodeShouldShowDeletedTreatment).
@@ -4812,7 +4819,20 @@ static void ApolloDeletedCommentsAdoptRawDeletedStubIfNeeded(id cellNode) {
 
 - (void)layout {
     %orig;
+    BOOL wasDeletedRow = objc_getAssociatedObject((id)self, kApolloDeletedCommentsHighlightViewKey) != nil;
     ApolloDeletedCommentsApplyCellHighlight((id)self);
+    if (wasDeletedRow || !objc_getAssociatedObject((id)self, kApolloDeletedCommentsHighlightViewKey)) return;
+    // This row just became a deleted one. Show Deleted Comments is tapped with the
+    // thread's rows already on screen, and Apollo keeps them, so neither -didLoad nor
+    // -didEnterDisplayState runs again to set it up. It had no recognizers, so the
+    // first tap on a hidden comment (Tap to Show) or on a link in recovered text
+    // collapsed the comment instead. Once per change, and off the layout pass, because
+    // UpdateCell invalidates layout (see -calculatedLayoutDidChange).
+    __weak id weakSelf = (id)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id cellNode = weakSelf;
+        if (cellNode && ApolloDeletedCommentsFeatureActive()) ApolloDeletedCommentsUpdateCell(cellNode);
+    });
 }
 
 %end
@@ -4864,7 +4884,9 @@ static void ApolloDeletedCommentsRevealCommentInsteadOfCollapsing(RDKComment *co
         RDKComment *cellComment = ApolloDeletedCommentsCommentFromCellNode(cellNode);
         if (![ApolloDeletedCommentsFullNameForComment(cellComment) isEqualToString:fullName]) continue;
 
-        ApolloDeletedCommentsForceCommentExpanded(comment, cellNode);
+        // Only when it is collapsed: setCollapsed: starts the wait for the collapse
+        // animation, and the row then grew 0.7 s after its text had changed.
+        if (ApolloDeletedCommentsCommentIsCollapsed(comment)) ApolloDeletedCommentsForceCommentExpanded(comment, cellNode);
         ApolloDeletedCommentsSynchronizeCommentModelDisplayState(cellNode);
 
         // Prefer the MarkdownNode captured live from its own layout hook; fall
